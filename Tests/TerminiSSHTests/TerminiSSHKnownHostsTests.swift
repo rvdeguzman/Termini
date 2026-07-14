@@ -144,8 +144,80 @@ final class TerminiSSHKnownHostsTests: XCTestCase {
         }
     }
 
+    func testImportedRawHostKeyAcceptsSameKey() throws {
+        let defaults = UserDefaults.standard
+        let storageKey = "Termini.SSHKnownHosts"
+        let savedEntries = defaults.data(forKey: storageKey)
+        defer {
+            if let savedEntries {
+                defaults.set(savedEntries, forKey: storageKey)
+            } else {
+                defaults.removeObject(forKey: storageKey)
+            }
+        }
+
+        let host = "imported-\(UUID().uuidString).example"
+        let trustedKey = try makeKnownHostKey(from: ed25519PublicKey)
+
+        try TerminiSSHKnownHosts.importTrustedHostKey(
+            rawRepresentation: try rawRepresentation(from: ed25519PublicKey),
+            host: host,
+            port: 2200
+        )
+
+        let result = try TerminiSSHKnownHostsStore.shared.validate(
+            presentedKey: trustedKey,
+            host: host.uppercased(),
+            port: 2200,
+            policy: .requireStoredHostKey,
+            pinnedFingerprint: nil
+        )
+
+        XCTAssertEqual(
+            result,
+            .matchedStoredHost(TerminiSSHKnownHostsStore.shared.entry(for: host, port: 2200)!)
+        )
+    }
+
+    func testImportedRawHostKeyRejectsChangedKey() throws {
+        let store = makeStore()
+        let trustedKey = try makeKnownHostKey(from: ed25519PublicKey)
+        let changedKey = try makeKnownHostKey(from: ecdsaPublicKey)
+
+        try store.importTrustedHostKey(
+            trustedKey,
+            host: "imported.example",
+            port: 2200
+        )
+
+        XCTAssertThrowsError(
+            try store.validate(
+                presentedKey: changedKey,
+                host: "imported.example",
+                port: 2200,
+                policy: .trustOnFirstUse,
+                pinnedFingerprint: nil
+            )
+        ) { error in
+            XCTAssertEqual(
+                error as? TerminiSSHHostKeyValidationError,
+                .changedHostKey(
+                    host: "imported.example",
+                    port: 2200,
+                    expected: trustedKey.fingerprint,
+                    presented: changedKey.fingerprint
+                )
+            )
+        }
+    }
+
     private func makeKnownHostKey(from openSSHPublicKey: String) throws -> TerminiKnownHostKey {
         try TerminiKnownHostKey(hostKey: NIOSSHPublicKey(openSSHPublicKey: openSSHPublicKey))
+    }
+
+    private func rawRepresentation(from openSSHPublicKey: String) throws -> Data {
+        let components = openSSHPublicKey.split(separator: " ", maxSplits: 2)
+        return try XCTUnwrap(Data(base64Encoded: String(components[1])))
     }
 
     private func makeStore() -> TerminiSSHKnownHostsStore {

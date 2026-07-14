@@ -56,6 +56,7 @@ struct TerminiKnownHostKey: Equatable, Sendable {
 
 enum TerminiSSHHostKeyValidationError: LocalizedError, Equatable, Sendable {
     case invalidHostKey
+    case invalidEndpoint
     case unknownHost(host: String, port: Int, fingerprint: String)
     case changedHostKey(host: String, port: Int, expected: String, presented: String)
     case fingerprintMismatch(expected: String, presented: String)
@@ -64,6 +65,8 @@ enum TerminiSSHHostKeyValidationError: LocalizedError, Equatable, Sendable {
         switch self {
         case .invalidHostKey:
             return "The SSH server presented an unreadable host key."
+        case .invalidEndpoint:
+            return "The SSH host and port must identify an endpoint."
         case .unknownHost(let host, let port, let fingerprint):
             return "The host \(host):\(port) is not trusted yet. Presented fingerprint: \(fingerprint)"
         case .changedHostKey(let host, let port, let expected, let presented):
@@ -71,6 +74,48 @@ enum TerminiSSHHostKeyValidationError: LocalizedError, Equatable, Sendable {
         case .fingerprintMismatch(let expected, let presented):
             return "The host fingerprint did not match. Expected \(expected), got \(presented)."
         }
+    }
+}
+
+/// Imports a Host key that an app previously trusted into TerminiSSH's
+/// endpoint-keyed known-hosts store before switching SSH implementations.
+public enum TerminiSSHKnownHosts {
+    /// `rawRepresentation` is the SSH wire-format Host key stored by the
+    /// previous SSH implementation.
+    ///
+    /// Importing the same key is idempotent. An existing different key for
+    /// this endpoint is rejected rather than replaced.
+    public static func importTrustedHostKey(
+        rawRepresentation: Data,
+        host: String,
+        port: Int = 22
+    ) throws {
+        let openSSHPublicKey = try openSSHPublicKey(from: rawRepresentation)
+        let hostKey = try NIOSSHPublicKey(openSSHPublicKey: openSSHPublicKey)
+        try TerminiSSHKnownHostsStore.shared.importTrustedHostKey(
+            TerminiKnownHostKey(hostKey: hostKey),
+            host: host,
+            port: port
+        )
+    }
+
+    private static func openSSHPublicKey(from rawRepresentation: Data) throws -> String {
+        guard rawRepresentation.count >= 4 else {
+            throw TerminiSSHHostKeyValidationError.invalidHostKey
+        }
+
+        let algorithmLength = rawRepresentation.prefix(4).reduce(0) {
+            ($0 << 8) | Int($1)
+        }
+        let algorithmEnd = 4 + algorithmLength
+        guard algorithmLength > 0,
+              algorithmEnd <= rawRepresentation.count,
+              let algorithm = String(data: rawRepresentation[4..<algorithmEnd], encoding: .utf8)
+        else {
+            throw TerminiSSHHostKeyValidationError.invalidHostKey
+        }
+
+        return "\(algorithm) \(rawRepresentation.base64EncodedString())"
     }
 }
 
@@ -112,6 +157,46 @@ final class TerminiSSHKnownHostsStore: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return loadAll()[hostKey(host: host, port: port)]
+    }
+
+    func importTrustedHostKey(
+        _ trustedKey: TerminiKnownHostKey,
+        host: String,
+        port: Int
+    ) throws {
+        let normalizedHost = normalizeHost(host)
+        guard !normalizedHost.isEmpty, port > 0 else {
+            throw TerminiSSHHostKeyValidationError.invalidEndpoint
+        }
+
+        lock.lock()
+        defer { lock.unlock() }
+
+        var entries = loadAll()
+        let key = hostKey(host: normalizedHost, port: port)
+        if let existing = entries[key] {
+            guard existing.fingerprint == trustedKey.fingerprint else {
+                throw TerminiSSHHostKeyValidationError.changedHostKey(
+                    host: normalizedHost,
+                    port: port,
+                    expected: existing.fingerprint,
+                    presented: trustedKey.fingerprint
+                )
+            }
+            return
+        }
+
+        let now = Date()
+        entries[key] = Entry(
+            host: normalizedHost,
+            port: port,
+            algorithm: trustedKey.algorithm,
+            fingerprint: trustedKey.fingerprint,
+            openSSHPublicKey: trustedKey.openSSHPublicKey,
+            addedAt: now,
+            lastSeenAt: now
+        )
+        saveAll(entries)
     }
 
     @discardableResult
